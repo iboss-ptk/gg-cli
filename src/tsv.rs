@@ -304,6 +304,8 @@ pub fn col_index_to_letter(idx: usize) -> String {
 mod tests {
     use super::*;
 
+    // ── col_index / letter conversions ──────────────────────────
+
     #[test]
     fn test_col_conversions() {
         assert_eq!(letter_to_col_index("A"), Some(0));
@@ -316,11 +318,182 @@ mod tests {
     }
 
     #[test]
+    fn test_col_triple_letter() {
+        assert_eq!(letter_to_col_index("AAA"), Some(702));
+        assert_eq!(col_index_to_letter(702), "AAA");
+    }
+
+    #[test]
+    fn test_col_roundtrip_stress() {
+        for i in 0..1000 {
+            let letter = col_index_to_letter(i);
+            assert_eq!(letter_to_col_index(&letter), Some(i));
+        }
+    }
+
+    // ── parse_cell_ref edge cases ───────────────────────────────
+
+    #[test]
     fn test_parse_cell_ref() {
         assert_eq!(parse_cell_ref("A1"), Some((0, 1)));
         assert_eq!(parse_cell_ref("B3"), Some((1, 3)));
         assert_eq!(parse_cell_ref("AA10"), Some((26, 10)));
     }
+
+    #[test]
+    fn test_parse_cell_ref_whitespace() {
+        assert_eq!(parse_cell_ref("  B3  "), Some((1, 3)));
+    }
+
+    #[test]
+    fn test_parse_cell_ref_dollar_signs() {
+        // $B$3 has non-alphanumeric '$' — those are skipped, leaving B and 3
+        assert_eq!(parse_cell_ref("$B$3"), Some((1, 3)));
+    }
+
+    #[test]
+    fn test_parse_cell_ref_lowercase() {
+        assert_eq!(parse_cell_ref("b3"), Some((1, 3)));
+        assert_eq!(parse_cell_ref("aa10"), Some((26, 10)));
+    }
+
+    #[test]
+    fn test_parse_cell_ref_empty() {
+        assert_eq!(parse_cell_ref(""), None);
+    }
+
+    #[test]
+    fn test_parse_cell_ref_only_letters() {
+        assert_eq!(parse_cell_ref("ABC"), None);
+    }
+
+    #[test]
+    fn test_parse_cell_ref_only_digits() {
+        assert_eq!(parse_cell_ref("123"), None);
+    }
+
+    #[test]
+    fn test_parse_cell_ref_special_chars() {
+        assert_eq!(parse_cell_ref("!!!"), None);
+    }
+
+    // ── parse_cell_range edge cases ─────────────────────────────
+
+    #[test]
+    fn test_range_single_cell() {
+        let refs = parse_cell_range("A1:A1").unwrap();
+        assert_eq!(refs, vec!["A1"]);
+    }
+
+    #[test]
+    fn test_range_multi_col_multi_row() {
+        let refs = parse_cell_range("A1:B2").unwrap();
+        assert_eq!(refs, vec!["A1", "A2", "B1", "B2"]);
+    }
+
+    #[test]
+    fn test_range_inverted_returns_empty() {
+        // start > end → inclusive range produces nothing
+        let refs = parse_cell_range("D5:A1").unwrap();
+        assert!(refs.is_empty());
+    }
+
+    #[test]
+    fn test_range_no_colon() {
+        assert!(parse_cell_range("A1").is_err());
+    }
+
+    #[test]
+    fn test_range_too_many_colons() {
+        assert!(parse_cell_range("A1:B2:C3").is_err());
+    }
+
+    #[test]
+    fn test_range_invalid_ref() {
+        assert!(parse_cell_range("A1:???").is_err());
+    }
+
+    // ── Cell type ───────────────────────────────────────────────
+
+    #[test]
+    fn test_cell_numeric_value_integer() {
+        let c = Cell::plain("42");
+        assert_eq!(c.numeric_value(), Some(42.0));
+    }
+
+    #[test]
+    fn test_cell_numeric_value_float() {
+        let c = Cell::plain("3.14");
+        assert_eq!(c.numeric_value(), Some(3.14));
+    }
+
+    #[test]
+    fn test_cell_numeric_value_negative() {
+        let c = Cell::plain("-7.5");
+        assert_eq!(c.numeric_value(), Some(-7.5));
+    }
+
+    #[test]
+    fn test_cell_numeric_value_scientific() {
+        let c = Cell::plain("1.5e3");
+        assert_eq!(c.numeric_value(), Some(1500.0));
+    }
+
+    #[test]
+    fn test_cell_numeric_value_non_numeric() {
+        let c = Cell::plain("hello");
+        assert_eq!(c.numeric_value(), None);
+    }
+
+    #[test]
+    fn test_cell_numeric_value_empty() {
+        let c = Cell::plain("");
+        assert_eq!(c.numeric_value(), None);
+    }
+
+    #[test]
+    fn test_cell_numeric_value_whitespace_padded() {
+        let c = Cell::plain("  10  ");
+        assert_eq!(c.numeric_value(), Some(10.0));
+    }
+
+    #[test]
+    fn test_cell_display_plain() {
+        let c = Cell::plain("hello");
+        assert_eq!(format!("{c}"), "hello");
+    }
+
+    #[test]
+    fn test_cell_display_with_formula() {
+        let c = Cell::with_formula("10", "B3*C3");
+        assert_eq!(format!("{c}"), "{=B3*C3} 10");
+    }
+
+    #[test]
+    fn test_cell_display_with_tag() {
+        let c = Cell::plain("Level").with_tag("header");
+        assert_eq!(format!("{c}"), "[@header] Level");
+    }
+
+    #[test]
+    fn test_cell_display_tag_and_formula() {
+        let c = Cell::with_formula("5.0", "E3/D3").with_tag("warning");
+        assert_eq!(format!("{c}"), "[@warning] {=E3/D3} 5.0");
+    }
+
+    #[test]
+    fn test_cell_display_multiple_tags() {
+        let c = Cell::plain("x").with_tag("bold").with_tag("error");
+        assert_eq!(format!("{c}"), "[@bold] [@error] x");
+    }
+
+    #[test]
+    fn test_cell_display_empty_value() {
+        let c = Cell::plain("");
+        assert_eq!(format!("{c}"), "");
+    }
+
+    // ── AnnotatedTsv parse edge cases ───────────────────────────
 
     #[test]
     fn test_parse_and_roundtrip() {
@@ -342,18 +515,207 @@ A\tB\tC
         assert_eq!(tsv.meta.sheet_id, 0);
         assert_eq!(tsv.col_indices, vec!["A", "B", "C"]);
         assert_eq!(tsv.rows.len(), 3);
-
-        // Header row
         assert_eq!(tsv.rows[0][0].tags, vec!["header"]);
         assert_eq!(tsv.rows[0][0].value, "Level");
-
-        // Data row with formula
         assert_eq!(tsv.rows[1][2].formula, Some("B3*C3".to_string()));
         assert_eq!(tsv.rows[1][2].value, "10");
 
-        // Roundtrip
         let output = tsv.to_string_annotated();
         let reparsed = AnnotatedTsv::parse(&output).unwrap();
         assert_eq!(reparsed.rows.len(), tsv.rows.len());
+    }
+
+    #[test]
+    fn test_parse_empty_input() {
+        let tsv = AnnotatedTsv::parse("").unwrap();
+        assert_eq!(tsv.meta.sheet_name, "");
+        assert_eq!(tsv.col_indices, vec![""]);
+        assert_eq!(tsv.rows.len(), 0);
+    }
+
+    #[test]
+    fn test_parse_only_metadata() {
+        let content = "## sheet: OnlyMeta\n## sheet_id: 5\n";
+        let tsv = AnnotatedTsv::parse(content).unwrap();
+        assert_eq!(tsv.meta.sheet_name, "OnlyMeta");
+        assert_eq!(tsv.meta.sheet_id, 5);
+        assert_eq!(tsv.rows.len(), 0);
+    }
+
+    #[test]
+    fn test_parse_no_metadata() {
+        let content = "A\tB\n1\t2\n3\t4\n";
+        let tsv = AnnotatedTsv::parse(content).unwrap();
+        assert_eq!(tsv.meta.sheet_name, "");
+        assert_eq!(tsv.col_indices, vec!["A", "B"]);
+        assert_eq!(tsv.rows.len(), 2);
+        assert_eq!(tsv.rows[0][0].value, "1");
+    }
+
+    #[test]
+    fn test_parse_jagged_rows() {
+        let content = "A\tB\tC\n1\t2\n3\t4\t5\t6\n";
+        let tsv = AnnotatedTsv::parse(content).unwrap();
+        assert_eq!(tsv.rows[0].len(), 2); // short row not padded
+        assert_eq!(tsv.rows[1].len(), 4); // wider row kept as-is
+    }
+
+    #[test]
+    fn test_parse_comment_rows_skipped() {
+        let content = "A\tB\n# this is a comment\n1\t2\n";
+        let tsv = AnnotatedTsv::parse(content).unwrap();
+        assert_eq!(tsv.rows.len(), 1);
+        assert_eq!(tsv.rows[0][0].value, "1");
+    }
+
+    #[test]
+    fn test_parse_blank_rows_skipped() {
+        let content = "A\tB\n1\t2\n\n3\t4\n";
+        let tsv = AnnotatedTsv::parse(content).unwrap();
+        assert_eq!(tsv.rows.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_multiple_tags_in_cell() {
+        let content = "A\n[@bold] [@error] critical value\n";
+        let tsv = AnnotatedTsv::parse(content).unwrap();
+        assert_eq!(tsv.rows[0][0].tags, vec!["bold", "error"]);
+        assert_eq!(tsv.rows[0][0].value, "critical value");
+    }
+
+    #[test]
+    fn test_parse_formula_with_complex_expression() {
+        let content = "A\n{=SUM(A1:A10)/COUNT(A1:A10)} 5.5\n";
+        let tsv = AnnotatedTsv::parse(content).unwrap();
+        assert_eq!(
+            tsv.rows[0][0].formula,
+            Some("SUM(A1:A10)/COUNT(A1:A10)".to_string())
+        );
+        assert_eq!(tsv.rows[0][0].value, "5.5");
+    }
+
+    #[test]
+    fn test_parse_bad_sheet_id_defaults_to_zero() {
+        let content = "## sheet_id: notanumber\nA\n1\n";
+        let tsv = AnnotatedTsv::parse(content).unwrap();
+        assert_eq!(tsv.meta.sheet_id, 0);
+    }
+
+    #[test]
+    fn test_parse_unknown_metadata_ignored() {
+        let content = "## sheet: X\n## unknown_key: whatever\nA\n1\n";
+        let tsv = AnnotatedTsv::parse(content).unwrap();
+        assert_eq!(tsv.meta.sheet_name, "X");
+        assert_eq!(tsv.rows.len(), 1);
+    }
+
+    // ── get_cell / get_cell_mut ─────────────────────────────────
+
+    fn make_simple_tsv() -> AnnotatedTsv {
+        AnnotatedTsv {
+            meta: TsvMeta {
+                sheet_name: "T".into(),
+                sheet_id: 0,
+                rows: 2,
+                cols: 2,
+                col_range: "A-B".into(),
+            },
+            col_indices: vec!["A".into(), "B".into()],
+            rows: vec![
+                vec![Cell::plain("h1"), Cell::plain("h2")],
+                vec![Cell::plain("10"), Cell::plain("20")],
+            ],
+        }
+    }
+
+    #[test]
+    fn test_get_cell_valid() {
+        let tsv = make_simple_tsv();
+        let cell = tsv.get_cell("A2").unwrap();
+        assert_eq!(cell.value, "h1");
+        let cell = tsv.get_cell("B3").unwrap();
+        assert_eq!(cell.value, "20");
+    }
+
+    #[test]
+    fn test_get_cell_row_1_returns_none() {
+        // Row 1 maps to row_idx = 1-2 which underflows via checked_sub
+        let tsv = make_simple_tsv();
+        assert!(tsv.get_cell("A1").is_none());
+    }
+
+    #[test]
+    fn test_get_cell_row_0_returns_none() {
+        let tsv = make_simple_tsv();
+        assert!(tsv.get_cell("A0").is_none());
+    }
+
+    #[test]
+    fn test_get_cell_out_of_bounds_row() {
+        let tsv = make_simple_tsv();
+        assert!(tsv.get_cell("A99").is_none());
+    }
+
+    #[test]
+    fn test_get_cell_out_of_bounds_col() {
+        let tsv = make_simple_tsv();
+        assert!(tsv.get_cell("Z2").is_none());
+    }
+
+    #[test]
+    fn test_get_cell_mut_updates_value() {
+        let mut tsv = make_simple_tsv();
+        let cell = tsv.get_cell_mut("B3").unwrap();
+        cell.value = "99".to_string();
+        assert_eq!(tsv.rows[1][1].value, "99");
+    }
+
+    // ── to_string_annotated / roundtrip stress ──────────────────
+
+    #[test]
+    fn test_roundtrip_preserves_formulas_and_tags() {
+        let content = "\
+## sheet: RT
+## sheet_id: 42
+#
+A\tB
+[@header] Name\t[@header] Score
+Alice\t{=SUM(B3:B5)} 100
+[@warning] Bob\t{=B3*2} 200
+";
+        let tsv = AnnotatedTsv::parse(content).unwrap();
+        let output = tsv.to_string_annotated();
+        let reparsed = AnnotatedTsv::parse(&output).unwrap();
+
+        assert_eq!(reparsed.meta.sheet_name, "RT");
+        assert_eq!(reparsed.meta.sheet_id, 42);
+        assert_eq!(reparsed.rows.len(), tsv.rows.len());
+
+        for (i, (orig, re)) in tsv.rows.iter().zip(reparsed.rows.iter()).enumerate() {
+            for (j, (oc, rc)) in orig.iter().zip(re.iter()).enumerate() {
+                assert_eq!(oc.value, rc.value, "value mismatch at row {i} col {j}");
+                assert_eq!(oc.formula, rc.formula, "formula mismatch at row {i} col {j}");
+                assert_eq!(oc.tags, rc.tags, "tags mismatch at row {i} col {j}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_roundtrip_empty_sheet() {
+        let tsv = AnnotatedTsv {
+            meta: TsvMeta {
+                sheet_name: "Empty".into(),
+                sheet_id: 0,
+                rows: 0,
+                cols: 0,
+                col_range: "".into(),
+            },
+            col_indices: vec![],
+            rows: vec![],
+        };
+        let output = tsv.to_string_annotated();
+        let reparsed = AnnotatedTsv::parse(&output).unwrap();
+        assert_eq!(reparsed.meta.sheet_name, "Empty");
+        assert_eq!(reparsed.rows.len(), 0);
     }
 }
