@@ -107,3 +107,250 @@ impl GgConfig {
             .unwrap_or(default_keep())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── Manifest roundtrip via save/load ────────────────────────
+
+    #[test]
+    fn test_manifest_save_load_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.toml");
+
+        let manifest = Manifest {
+            spreadsheet_id: "abc123".into(),
+            spreadsheet_url: "https://example.com".into(),
+            title: "Test Sheet".into(),
+            pulled_at: "2026-01-01T00:00:00Z".into(),
+            revision_hash: "sha256:deadbeef".into(),
+            tabs: vec![
+                TabEntry {
+                    title: "Tab1".into(),
+                    sheet_id: 0,
+                    file: "tabs/Tab1.tsv".into(),
+                },
+                TabEntry {
+                    title: "Tab2".into(),
+                    sheet_id: 42,
+                    file: "tabs/Tab2.tsv".into(),
+                },
+            ],
+        };
+        manifest.save(&path).unwrap();
+        let loaded = Manifest::load(&path).unwrap();
+
+        assert_eq!(loaded.spreadsheet_id, "abc123");
+        assert_eq!(loaded.title, "Test Sheet");
+        assert_eq!(loaded.tabs.len(), 2);
+        assert_eq!(loaded.tabs[0].title, "Tab1");
+        assert_eq!(loaded.tabs[1].sheet_id, 42);
+    }
+
+    // ── Manifest with only required field ───────────────────────
+
+    #[test]
+    fn test_manifest_minimal_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.toml");
+        std::fs::write(&path, "spreadsheet_id = \"minimal\"\n").unwrap();
+
+        let loaded = Manifest::load(&path).unwrap();
+        assert_eq!(loaded.spreadsheet_id, "minimal");
+        assert_eq!(loaded.title, ""); // serde default
+        assert_eq!(loaded.tabs.len(), 0); // serde default
+        assert_eq!(loaded.pulled_at, "");
+        assert_eq!(loaded.revision_hash, "");
+    }
+
+    // ── Manifest load missing file → error ──────────────────────
+
+    #[test]
+    fn test_manifest_load_missing_file() {
+        let result = Manifest::load(Path::new("/nonexistent/manifest.toml"));
+        assert!(result.is_err());
+    }
+
+    // ── Manifest load invalid TOML → error ──────────────────────
+
+    #[test]
+    fn test_manifest_load_invalid_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.toml");
+        std::fs::write(&path, "this is not valid toml {{{{").unwrap();
+
+        let result = Manifest::load(&path);
+        assert!(result.is_err());
+    }
+
+    // ── GgConfig defaults when file missing ─────────────────────
+
+    #[test]
+    fn test_gg_config_load_missing_returns_default() {
+        let config = GgConfig::load(Path::new("/nonexistent/gg.toml")).unwrap();
+        assert!(config.styles.is_empty());
+        assert!(config.snapshots.is_none());
+        assert_eq!(config.max_snapshots(), 10);
+    }
+
+    // ── GgConfig roundtrip ──────────────────────────────────────
+
+    #[test]
+    fn test_gg_config_save_load_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gg.toml");
+
+        let mut config = GgConfig::default();
+        config.styles.insert(
+            "error".into(),
+            StyleRule {
+                bg: Some("#ff0000".into()),
+                fg: None,
+                bold: None,
+                italic: None,
+                strikethrough: None,
+                border_top: None,
+                border_bottom: None,
+            },
+        );
+        config.styles.insert(
+            "header".into(),
+            StyleRule {
+                bg: Some("#4a86c8".into()),
+                fg: Some("#ffffff".into()),
+                bold: Some(true),
+                italic: None,
+                strikethrough: None,
+                border_top: None,
+                border_bottom: None,
+            },
+        );
+        config.snapshots = Some(SnapshotConfig { keep: 5 });
+
+        config.save(&path).unwrap();
+        let loaded = GgConfig::load(&path).unwrap();
+
+        assert_eq!(loaded.styles.len(), 2);
+        assert_eq!(loaded.styles["error"].bg.as_deref(), Some("#ff0000"));
+        assert_eq!(loaded.styles["header"].bold, Some(true));
+        assert_eq!(loaded.max_snapshots(), 5);
+    }
+
+    // ── GgConfig empty file → default ───────────────────────────
+
+    #[test]
+    fn test_gg_config_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gg.toml");
+        std::fs::write(&path, "").unwrap();
+
+        let config = GgConfig::load(&path).unwrap();
+        assert!(config.styles.is_empty());
+        assert_eq!(config.max_snapshots(), 10);
+    }
+
+    // ── GgConfig invalid TOML → error ───────────────────────────
+
+    #[test]
+    fn test_gg_config_invalid_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gg.toml");
+        std::fs::write(&path, "[[[broken").unwrap();
+
+        assert!(GgConfig::load(&path).is_err());
+    }
+
+    // ── max_snapshots edge cases ────────────────────────────────
+
+    #[test]
+    fn test_max_snapshots_default() {
+        let config = GgConfig::default();
+        assert_eq!(config.max_snapshots(), 10);
+    }
+
+    #[test]
+    fn test_max_snapshots_custom() {
+        let config = GgConfig {
+            snapshots: Some(SnapshotConfig { keep: 3 }),
+            ..Default::default()
+        };
+        assert_eq!(config.max_snapshots(), 3);
+    }
+
+    #[test]
+    fn test_max_snapshots_zero() {
+        let config = GgConfig {
+            snapshots: Some(SnapshotConfig { keep: 0 }),
+            ..Default::default()
+        };
+        assert_eq!(config.max_snapshots(), 0);
+    }
+
+    // ── Snapshot config default from TOML ───────────────────────
+
+    #[test]
+    fn test_snapshot_config_default_keep_from_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gg.toml");
+        std::fs::write(&path, "[snapshots]\n").unwrap();
+
+        let config = GgConfig::load(&path).unwrap();
+        assert_eq!(config.max_snapshots(), 10);
+    }
+
+    // ── StyleRule optional fields ───────────────────────────────
+
+    #[test]
+    fn test_style_rule_all_none() {
+        let rule = StyleRule {
+            bg: None,
+            fg: None,
+            bold: None,
+            italic: None,
+            strikethrough: None,
+            border_top: None,
+            border_bottom: None,
+        };
+        let toml_str = toml::to_string(&rule).unwrap();
+        // All None fields should be skipped
+        assert_eq!(toml_str.trim(), "");
+    }
+
+    #[test]
+    fn test_style_rule_all_set() {
+        let rule = StyleRule {
+            bg: Some("#ff0000".into()),
+            fg: Some("#00ff00".into()),
+            bold: Some(true),
+            italic: Some(true),
+            strikethrough: Some(true),
+            border_top: Some("solid".into()),
+            border_bottom: Some("dashed".into()),
+        };
+        let toml_str = toml::to_string(&rule).unwrap();
+        let parsed: StyleRule = toml::from_str(&toml_str).unwrap();
+        assert_eq!(parsed.bg.as_deref(), Some("#ff0000"));
+        assert_eq!(parsed.bold, Some(true));
+        assert_eq!(parsed.border_top.as_deref(), Some("solid"));
+    }
+
+    // ── Manifest save creates parent dirs ───────────────────────
+
+    #[test]
+    fn test_manifest_save_creates_parent_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deep").join("nested").join("manifest.toml");
+
+        let manifest = Manifest {
+            spreadsheet_id: "test".into(),
+            spreadsheet_url: "".into(),
+            title: "".into(),
+            pulled_at: "".into(),
+            revision_hash: "".into(),
+            tabs: vec![],
+        };
+        manifest.save(&path).unwrap();
+        assert!(path.exists());
+    }
+}

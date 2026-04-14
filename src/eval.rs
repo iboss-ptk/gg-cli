@@ -683,14 +683,39 @@ mod tests {
         }
     }
 
+    /// Helper: build a TSV with a specific set of rows (row 0 = header, row 1+ = data)
+    fn tsv_from_rows(rows: Vec<Vec<Cell>>) -> AnnotatedTsv {
+        let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        AnnotatedTsv {
+            meta: crate::tsv::TsvMeta {
+                sheet_name: "T".into(),
+                sheet_id: 0,
+                rows: rows.len(),
+                cols,
+                col_range: "".into(),
+            },
+            col_indices: (0..cols)
+                .map(crate::tsv::col_index_to_letter)
+                .collect(),
+            rows,
+        }
+    }
+
+    fn eval_expr(expr: &str) -> Result<f64> {
+        let tsv = make_test_tsv();
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        let mut visited = HashSet::new();
+        engine.eval_expression(expr, &mut visited)
+    }
+
+    // ── basic formula evaluation ────────────────────────────────
+
     #[test]
     fn test_basic_formula_eval() {
         let tsv = make_test_tsv();
         let mut engine = FormulaEngine::from_tsv(&tsv);
-        let result = engine.evaluate("C3").unwrap();
-        assert_eq!(result, 10.0);
-        let result = engine.evaluate("C4").unwrap();
-        assert_eq!(result, 30.0);
+        assert_eq!(engine.evaluate("C3").unwrap(), 10.0);
+        assert_eq!(engine.evaluate("C4").unwrap(), 30.0);
     }
 
     #[test]
@@ -698,22 +723,571 @@ mod tests {
         let tsv = make_test_tsv();
         let mut engine = FormulaEngine::from_tsv(&tsv);
         engine.set_value("B3", 20.0);
-        let result = engine.evaluate("C3").unwrap();
-        assert_eq!(result, 20.0);
+        assert_eq!(engine.evaluate("C3").unwrap(), 20.0);
     }
 
     #[test]
-    fn test_sum() {
+    fn test_sum_tokenize() {
         let tokens = tokenize("SUM(A3:A4)").unwrap();
         assert!(!tokens.is_empty());
     }
 
+    // ── operator precedence ─────────────────────────────────────
+
     #[test]
-    fn test_arithmetic() {
+    fn test_arithmetic_precedence() {
+        assert_eq!(eval_expr("2+3*4").unwrap(), 14.0);
+    }
+
+    #[test]
+    fn test_precedence_parens_override() {
+        assert_eq!(eval_expr("(2+3)*4").unwrap(), 20.0);
+    }
+
+    #[test]
+    fn test_precedence_power_over_multiply() {
+        assert_eq!(eval_expr("2*3^2").unwrap(), 18.0);
+    }
+
+    #[test]
+    fn test_precedence_nested_parens() {
+        assert_eq!(eval_expr("((1+2)*(3+4))").unwrap(), 21.0);
+    }
+
+    #[test]
+    fn test_subtraction_chain() {
+        assert_eq!(eval_expr("10-3-2").unwrap(), 5.0);
+    }
+
+    #[test]
+    fn test_division_chain() {
+        assert_eq!(eval_expr("100/5/4").unwrap(), 5.0);
+    }
+
+    #[test]
+    fn test_unary_negative() {
+        assert_eq!(eval_expr("-5+3").unwrap(), -2.0);
+    }
+
+    #[test]
+    fn test_double_negative_in_parens() {
+        // The tokenizer treats unary minus followed by '(' as a negative-number parse attempt,
+        // which fails. This is a known limitation — use 0-(...) as a workaround.
+        assert_eq!(eval_expr("0-(-5)").unwrap(), 5.0);
+    }
+
+    #[test]
+    fn test_negative_times_negative() {
+        assert_eq!(eval_expr("-3*-2").unwrap(), 6.0);
+    }
+
+    // ── comparison operators ────────────────────────────────────
+
+    #[test]
+    fn test_comparison_greater() {
+        assert_eq!(eval_expr("5>3").unwrap(), 1.0);
+        assert_eq!(eval_expr("3>5").unwrap(), 0.0);
+    }
+
+    #[test]
+    fn test_comparison_less() {
+        assert_eq!(eval_expr("2<9").unwrap(), 1.0);
+        assert_eq!(eval_expr("9<2").unwrap(), 0.0);
+    }
+
+    #[test]
+    fn test_comparison_equal() {
+        assert_eq!(eval_expr("7=7").unwrap(), 1.0);
+        assert_eq!(eval_expr("7=8").unwrap(), 0.0);
+    }
+
+    // ── division by zero ────────────────────────────────────────
+
+    #[test]
+    fn test_division_by_zero() {
+        assert!(eval_expr("1/0").is_err());
+    }
+
+    #[test]
+    fn test_division_by_zero_in_formula() {
+        let tsv = tsv_from_rows(vec![
+            vec![Cell::plain("H")],
+            vec![Cell::plain("0")],
+            vec![Cell::with_formula("ERR", "1/A3")],
+        ]);
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        assert!(engine.evaluate("A4").is_err());
+    }
+
+    // ── circular references ─────────────────────────────────────
+
+    #[test]
+    fn test_circular_reference_self() {
+        let tsv = tsv_from_rows(vec![
+            vec![Cell::plain("H")],
+            vec![Cell::with_formula("0", "A3")], // A3 references itself
+        ]);
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        assert!(engine.evaluate("A3").is_err());
+    }
+
+    #[test]
+    fn test_circular_reference_mutual() {
+        let tsv = tsv_from_rows(vec![
+            vec![Cell::plain("H1"), Cell::plain("H2")],
+            vec![
+                Cell::with_formula("0", "B3"), // A3 = B3
+                Cell::with_formula("0", "A3"), // B3 = A3
+            ],
+        ]);
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        assert!(engine.evaluate("A3").is_err());
+    }
+
+    #[test]
+    fn test_circular_reference_chain() {
+        // A3 -> B3 -> C3 -> A3
+        let tsv = tsv_from_rows(vec![
+            vec![Cell::plain("H"), Cell::plain("H"), Cell::plain("H")],
+            vec![
+                Cell::with_formula("0", "B3"),
+                Cell::with_formula("0", "C3"),
+                Cell::with_formula("0", "A3"),
+            ],
+        ]);
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        assert!(engine.evaluate("A3").is_err());
+    }
+
+    // ── missing cell references ─────────────────────────────────
+
+    #[test]
+    fn test_missing_cell_errors() {
         let tsv = make_test_tsv();
         let mut engine = FormulaEngine::from_tsv(&tsv);
-        let mut visited = HashSet::new();
-        let r = engine.eval_expression("2+3*4", &mut visited).unwrap();
-        assert_eq!(r, 14.0);
+        assert!(engine.evaluate("Z99").is_err());
+    }
+
+    #[test]
+    fn test_formula_referencing_missing_cell() {
+        let tsv = tsv_from_rows(vec![
+            vec![Cell::plain("H")],
+            vec![Cell::with_formula("0", "Z99+1")],
+        ]);
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        assert!(engine.evaluate("A3").is_err());
+    }
+
+    // ── SUM function ────────────────────────────────────────────
+
+    #[test]
+    fn test_sum_range() {
+        let tsv = tsv_from_rows(vec![
+            vec![Cell::plain("H")],
+            vec![Cell::plain("10")],
+            vec![Cell::plain("20")],
+            vec![Cell::plain("30")],
+            vec![Cell::with_formula("0", "SUM(A3:A5)")],
+        ]);
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        assert_eq!(engine.evaluate("A6").unwrap(), 60.0);
+    }
+
+    #[test]
+    fn test_sum_single_value() {
+        let tsv = tsv_from_rows(vec![
+            vec![Cell::plain("H")],
+            vec![Cell::plain("42")],
+            vec![Cell::with_formula("0", "SUM(A3:A3)")],
+        ]);
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        assert_eq!(engine.evaluate("A4").unwrap(), 42.0);
+    }
+
+    // ── AVERAGE function ────────────────────────────────────────
+
+    #[test]
+    fn test_average() {
+        let tsv = tsv_from_rows(vec![
+            vec![Cell::plain("H")],
+            vec![Cell::plain("10")],
+            vec![Cell::plain("20")],
+            vec![Cell::with_formula("0", "AVERAGE(A3:A4)")],
+        ]);
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        assert_eq!(engine.evaluate("A5").unwrap(), 15.0);
+    }
+
+    // ── MIN / MAX ───────────────────────────────────────────────
+
+    #[test]
+    fn test_min() {
+        let tsv = tsv_from_rows(vec![
+            vec![Cell::plain("H")],
+            vec![Cell::plain("5")],
+            vec![Cell::plain("-3")],
+            vec![Cell::plain("10")],
+            vec![Cell::with_formula("0", "MIN(A3:A5)")],
+        ]);
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        assert_eq!(engine.evaluate("A6").unwrap(), -3.0);
+    }
+
+    #[test]
+    fn test_max() {
+        let tsv = tsv_from_rows(vec![
+            vec![Cell::plain("H")],
+            vec![Cell::plain("5")],
+            vec![Cell::plain("-3")],
+            vec![Cell::plain("10")],
+            vec![Cell::with_formula("0", "MAX(A3:A5)")],
+        ]);
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        assert_eq!(engine.evaluate("A6").unwrap(), 10.0);
+    }
+
+    // ── COUNT function ──────────────────────────────────────────
+
+    #[test]
+    fn test_count() {
+        let tsv = tsv_from_rows(vec![
+            vec![Cell::plain("H")],
+            vec![Cell::plain("1")],
+            vec![Cell::plain("2")],
+            vec![Cell::plain("3")],
+            vec![Cell::with_formula("0", "COUNT(A3:A5)")],
+        ]);
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        assert_eq!(engine.evaluate("A6").unwrap(), 3.0);
+    }
+
+    // ── IF function ─────────────────────────────────────────────
+
+    #[test]
+    fn test_if_true_branch() {
+        assert_eq!(eval_expr("IF(1,10,20)").unwrap(), 10.0);
+    }
+
+    #[test]
+    fn test_if_false_branch() {
+        assert_eq!(eval_expr("IF(0,10,20)").unwrap(), 20.0);
+    }
+
+    #[test]
+    fn test_if_with_comparison() {
+        assert_eq!(eval_expr("IF(5>3,100,0)").unwrap(), 100.0);
+        assert_eq!(eval_expr("IF(2>8,100,0)").unwrap(), 0.0);
+    }
+
+    #[test]
+    fn test_if_nested() {
+        assert_eq!(eval_expr("IF(1,IF(0,1,2),3)").unwrap(), 2.0);
+    }
+
+    // ── ROUND function ──────────────────────────────────────────
+
+    #[test]
+    fn test_round_zero_decimals() {
+        assert_eq!(eval_expr("ROUND(3.7)").unwrap(), 4.0);
+    }
+
+    #[test]
+    fn test_round_two_decimals() {
+        assert_eq!(eval_expr("ROUND(3.14159,2)").unwrap(), 3.14);
+    }
+
+    #[test]
+    fn test_round_negative_value() {
+        assert_eq!(eval_expr("ROUND(-2.5)").unwrap(), -3.0);
+    }
+
+    // ── ABS function ────────────────────────────────────────────
+
+    #[test]
+    fn test_abs_positive() {
+        assert_eq!(eval_expr("ABS(5)").unwrap(), 5.0);
+    }
+
+    #[test]
+    fn test_abs_negative() {
+        assert_eq!(eval_expr("ABS(-5)").unwrap(), 5.0);
+    }
+
+    #[test]
+    fn test_abs_zero() {
+        assert_eq!(eval_expr("ABS(0)").unwrap(), 0.0);
+    }
+
+    // ── SQRT function ───────────────────────────────────────────
+
+    #[test]
+    fn test_sqrt() {
+        assert_eq!(eval_expr("SQRT(25)").unwrap(), 5.0);
+    }
+
+    #[test]
+    fn test_sqrt_zero() {
+        assert_eq!(eval_expr("SQRT(0)").unwrap(), 0.0);
+    }
+
+    #[test]
+    fn test_sqrt_negative_is_nan() {
+        let result = eval_expr("SQRT(-1)").unwrap();
+        assert!(result.is_nan());
+    }
+
+    // ── POWER function ──────────────────────────────────────────
+
+    #[test]
+    fn test_power() {
+        assert_eq!(eval_expr("POWER(2,10)").unwrap(), 1024.0);
+    }
+
+    #[test]
+    fn test_power_zero_exponent() {
+        assert_eq!(eval_expr("POWER(99,0)").unwrap(), 1.0);
+    }
+
+    #[test]
+    fn test_power_fractional() {
+        let result = eval_expr("POWER(4,0.5)").unwrap();
+        assert!((result - 2.0).abs() < 1e-10);
+    }
+
+    // ── LOG / LN functions ──────────────────────────────────────
+
+    #[test]
+    fn test_log10() {
+        assert_eq!(eval_expr("LOG(100)").unwrap(), 2.0);
+    }
+
+    #[test]
+    fn test_ln() {
+        let result = eval_expr("LN(1)").unwrap();
+        assert!((result - 0.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_log_negative_is_nan() {
+        let result = eval_expr("LOG(-1)").unwrap();
+        assert!(result.is_nan());
+    }
+
+    // ── FLOOR / CEILING ─────────────────────────────────────────
+
+    #[test]
+    fn test_floor() {
+        assert_eq!(eval_expr("FLOOR(3.9)").unwrap(), 3.0);
+        assert_eq!(eval_expr("FLOOR(-1.1)").unwrap(), -2.0);
+    }
+
+    #[test]
+    fn test_ceiling() {
+        assert_eq!(eval_expr("CEILING(3.1)").unwrap(), 4.0);
+        assert_eq!(eval_expr("CEILING(-1.9)").unwrap(), -1.0);
+    }
+
+    // ── MOD function ────────────────────────────────────────────
+
+    #[test]
+    fn test_mod() {
+        assert_eq!(eval_expr("MOD(10,3)").unwrap(), 1.0);
+    }
+
+    #[test]
+    fn test_mod_even_division() {
+        assert_eq!(eval_expr("MOD(9,3)").unwrap(), 0.0);
+    }
+
+    // ── unsupported / unknown functions ─────────────────────────
+
+    #[test]
+    fn test_vlookup_unsupported() {
+        assert!(eval_expr("VLOOKUP(1,A1:B5,2,0)").is_err());
+    }
+
+    #[test]
+    fn test_index_unsupported() {
+        assert!(eval_expr("INDEX(A1:A5,3)").is_err());
+    }
+
+    #[test]
+    fn test_match_unsupported() {
+        assert!(eval_expr("MATCH(5,A1:A10,0)").is_err());
+    }
+
+    #[test]
+    fn test_unknown_function() {
+        assert!(eval_expr("BOGUS(1,2,3)").is_err());
+    }
+
+    // ── tokenizer edge cases ────────────────────────────────────
+
+    #[test]
+    fn test_tokenize_empty() {
+        let tokens = tokenize("").unwrap();
+        assert!(tokens.is_empty());
+    }
+
+    #[test]
+    fn test_tokenize_whitespace_only() {
+        let tokens = tokenize("   ").unwrap();
+        assert!(tokens.is_empty());
+    }
+
+    #[test]
+    fn test_tokenize_string_literal() {
+        let tokens = tokenize("\"hello\"").unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert!(matches!(&tokens[0], Token::StringLit(s) if s == "hello"));
+    }
+
+    #[test]
+    fn test_tokenize_cell_ref_with_dollar() {
+        // '$' is an identifier character in the tokenizer, so $A$1 becomes
+        // the cell ref "$A$1" which is cleaned to "A1" during evaluation.
+        let tokens = tokenize("$A$1").unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert!(matches!(&tokens[0], Token::CellRef(r) if r == "$A$1"));
+    }
+
+    #[test]
+    fn test_tokenize_range() {
+        let tokens = tokenize("A1:B10").unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert!(matches!(&tokens[0], Token::Range(r) if r == "A1:B10"));
+    }
+
+    #[test]
+    fn test_tokenize_function_recognized() {
+        let tokens = tokenize("SUM(").unwrap();
+        assert!(matches!(&tokens[0], Token::Function(f) if f == "SUM"));
+        assert!(matches!(&tokens[1], Token::LParen));
+    }
+
+    #[test]
+    fn test_tokenize_decimal_number() {
+        let tokens = tokenize("3.14").unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert!(matches!(&tokens[0], Token::Number(n) if (*n - 3.14).abs() < 1e-10));
+    }
+
+    #[test]
+    fn test_tokenize_negative_number_start() {
+        let tokens = tokenize("-5").unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert!(matches!(&tokens[0], Token::Number(n) if *n == -5.0));
+    }
+
+    // ── evaluate_all ────────────────────────────────────────────
+
+    #[test]
+    fn test_evaluate_all() {
+        let tsv = make_test_tsv();
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        let results = engine.evaluate_all().unwrap();
+        assert_eq!(*results.get("C3").unwrap(), 10.0);
+        assert_eq!(*results.get("C4").unwrap(), 30.0);
+    }
+
+    // ── apply_to_tsv ────────────────────────────────────────────
+
+    #[test]
+    fn test_apply_to_tsv_updates_formula_cells() {
+        let mut tsv = make_test_tsv();
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        engine.set_value("B3", 50.0);
+        engine.evaluate_all().unwrap();
+        engine.apply_to_tsv(&mut tsv);
+
+        // C3 had formula B3*A3, with B3=50, A3=1 → 50
+        assert_eq!(tsv.rows[1][2].value, "50");
+        // C4 had formula B4*A4, B4=15, A4=2 → 30 (unchanged)
+        assert_eq!(tsv.rows[2][2].value, "30");
+    }
+
+    #[test]
+    fn test_apply_to_tsv_does_not_change_plain_cells() {
+        let mut tsv = make_test_tsv();
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        engine.set_value("A3", 999.0);
+        engine.apply_to_tsv(&mut tsv);
+        // A3 has no formula → value should remain "1" (from original TSV text)
+        assert_eq!(tsv.rows[1][0].value, "1");
+    }
+
+    // ── chained formulas (dependency graph) ─────────────────────
+
+    #[test]
+    fn test_chained_formulas() {
+        // A3=5, B3=A3*2, C3=B3+10
+        let tsv = tsv_from_rows(vec![
+            vec![Cell::plain("H"), Cell::plain("H"), Cell::plain("H")],
+            vec![
+                Cell::plain("5"),
+                Cell::with_formula("10", "A3*2"),
+                Cell::with_formula("20", "B3+10"),
+            ],
+        ]);
+        let mut engine = FormulaEngine::from_tsv(&tsv);
+        assert_eq!(engine.evaluate("C3").unwrap(), 20.0);
+
+        // what-if: A3 = 10 → B3 = 20 → C3 = 30
+        engine.set_value("A3", 10.0);
+        let mut engine2 = FormulaEngine {
+            formulas: engine.formulas.clone(),
+            values: engine.values.clone(),
+            string_values: engine.string_values.clone(),
+        };
+        assert_eq!(engine2.evaluate("C3").unwrap(), 30.0);
+    }
+
+    // ── complex expressions ─────────────────────────────────────
+
+    #[test]
+    fn test_deeply_nested_arithmetic() {
+        assert_eq!(eval_expr("((((1+2)+3)+4)+5)").unwrap(), 15.0);
+    }
+
+    #[test]
+    fn test_mixed_ops_and_functions() {
+        assert_eq!(eval_expr("ABS(-3)+SQRT(16)*2").unwrap(), 11.0);
+    }
+
+    #[test]
+    fn test_power_operator() {
+        assert_eq!(eval_expr("2^10").unwrap(), 1024.0);
+    }
+
+    // ── format_number edge cases ────────────────────────────────
+
+    #[test]
+    fn test_format_number_integer() {
+        assert_eq!(format_number(42.0), "42");
+    }
+
+    #[test]
+    fn test_format_number_float() {
+        assert_eq!(format_number(3.14), "3.14");
+    }
+
+    #[test]
+    fn test_format_number_trailing_zeros_stripped() {
+        assert_eq!(format_number(1.5000), "1.5");
+    }
+
+    #[test]
+    fn test_format_number_zero() {
+        assert_eq!(format_number(0.0), "0");
+    }
+
+    #[test]
+    fn test_format_number_negative() {
+        assert_eq!(format_number(-7.0), "-7");
+    }
+
+    #[test]
+    fn test_format_number_small_decimal() {
+        assert_eq!(format_number(0.001), "0.001");
     }
 }
